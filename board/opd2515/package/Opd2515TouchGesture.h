@@ -788,6 +788,15 @@ inline void resetGestureSession(TouchGestureEngine &g) {
     memset(g.edgeStartLy, 0, sizeof(g.edgeStartLy));
 }
 
+// Release-only fallback when the physical sink is disabled on reset.
+// No synthetic lift: that could turn an unfinished gesture into a tap.
+inline GestureOutput releasePadSession(TouchGestureEngine &g) {
+    GestureOutput out = {};
+    out.emitTrackpad = g.heldButtons != 0u || g.pulseButton != 0u;
+    resetGestureSession(g);
+    return out;
+}
+
 inline int32_t iabs32(int32_t v) { return v < 0 ? -v : v; }
 
 inline int16_t clampI16(int32_t v) {
@@ -1925,6 +1934,76 @@ inline GestureOutput processGestureFrame(
         g.stats.relReports++;
     }
     return out;
+}
+
+// SmartPalm: acknowledge actual trackpad participants, not all published HID
+// IDs. Never turn an undecided tap, pinch, keyboard touch or cancelled peer
+// into a protected contact. A scroll must already be outside tap slop.
+inline uint32_t trackpadMotionOwners(const TouchGestureEngine &g, uint32_t count,
+                                     uint32_t cancelMask) {
+    if (cancelMask || count != g.prevFingers || count != g.peakFingers ||
+        g.edgeRejectedMask || g.cancelledGesturePeers || g.fourActive) return 0;
+    const bool scrolling = count == 2 && g.motionUnlocked && !g.threeActive &&
+        !g.gestureFired && !g.twoPinchActive && g.maxTravel > g.cfg.twoTapMaxMovePx;
+    const bool dragging = count == 3 && g.threeDragging && (g.heldButtons & 1u);
+    return (scrolling || dragging) ? g.prevRawMask : 0;
+}
+
+// A receipt belongs to the next scan only. Tag it with the mode generation
+// so even a trackpad -> direct -> trackpad round trip invalidates it.
+struct PadMotionReceipt {
+    uint64_t pending;
+
+    void publish(uint32_t generation, uint32_t owners) {
+        const uint64_t token = owners ? (uint64_t(generation) << 32) | owners : 0;
+        __atomic_store_n(&pending, token, __ATOMIC_RELEASE);
+    }
+
+    uint64_t take(uint32_t generation, uint32_t mode) {
+        const uint64_t token = __atomic_exchange_n(&pending, 0ULL, __ATOMIC_ACQ_REL);
+        if (mode != kModeTrackpad || (token >> 32) != generation) return 0;
+        return token;
+    }
+};
+
+// Keep a continued gesture on its original surface, even if a mode switch
+// races the gap between classification and dispatch. Preserve unrelated IDs.
+struct PadDispatch {
+    uint32_t mode;
+    uint32_t generation;
+    uint32_t owners;
+
+    // Check inside the same command gate that commits the reset button-up.
+    bool canSubmit(uint32_t liveMode, uint32_t liveGeneration) const {
+        return mode == kModeTrackpad && mode == liveMode && generation == liveGeneration;
+    }
+
+    uint32_t blocked(uint64_t binding) const {
+        if (mode == kModeTrackpad && generation == binding >> 32) return 0;
+        return static_cast<uint32_t>(binding);
+    }
+};
+
+inline uint32_t removePadContacts(uint32_t mask, uint32_t &count, int32_t *xs, int32_t *ys,
+                                  int32_t *ids, int32_t *ws, uint8_t *ew = nullptr,
+                                  uint8_t *eh = nullptr) {
+    uint32_t kept = 0, removed = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t id = static_cast<uint32_t>(ids[i]);
+        if (id < kMaxContacts && (mask & (1u << id))) {
+            removed |= 1u << id;
+            continue;
+        }
+        if (kept != i) {
+            xs[kept] = xs[i]; ys[kept] = ys[i];
+            ids[kept] = ids[i]; ws[kept] = ws[i];
+            if (ew) ew[kept] = ew[i];
+            if (eh) eh[kept] = eh[i];
+        }
+        ++kept;
+    }
+    count = kept;
+    return removed;
 }
 
 // Tracks kernel `Opd2515GestureActionSeq` published on `Opd2515TouchHid` (0x9969).

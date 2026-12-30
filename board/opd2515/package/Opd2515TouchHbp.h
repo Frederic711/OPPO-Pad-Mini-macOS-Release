@@ -166,6 +166,7 @@ struct HbpStats {
     uint32_t edgeGuardPromotes;
     uint32_t edgeCornerPasses;
     uint32_t edgeTapReplays;
+    uint32_t padContinuations;
     uint32_t singleCancels;
     uint32_t zInstabilityClamps;
     uint32_t idSwapsAvoided;
@@ -184,6 +185,19 @@ struct HbpFrameOutput {
     uint32_t cancelMask;                 // bitmask of external HID slots to cancel (Confidence=0)
     int32_t  maxValidPeak;
     uint32_t activeInternalCount;        // total tracked contacts including palms/edges
+};
+
+struct HbpPadMotion {
+    uint64_t receipt;  // One scan only: mode generation and admitted trackpad IDs.
+    uint64_t compact;  // Last verified compact group, never renewed by a wide sample.
+    uint64_t bound;    // Never reroute the recovered group before physical lift.
+    uint32_t scanMs;
+    uint32_t compactMs;
+    bool     interrupted;
+    uint8_t  wideFrames;
+    uint8_t  rotation;
+
+    bool active() const { return bound || compact; }
 };
 
 struct HbpEngineState {
@@ -231,6 +245,7 @@ struct HbpEngineState {
     HbpTrackSlot   slots[kHbpInternalSlots];
     HbpPalmHistory palms[kHbpPalmHistCap];
     uint32_t       palmHistCursor;
+    HbpPadMotion   padMotion;
     // Deferred mid-edge quick-tap replay pulse (emits 1-frame Down on lift, then clean Up next frame)
     bool           deferredTapActive;
     uint8_t        deferredTapFramesLeft;
@@ -256,8 +271,17 @@ inline void resetHbpTracks(HbpEngineState &st) {
     }
     memset(st.palms, 0, sizeof(st.palms));
     st.palmHistCursor = 0u;
+    st.padMotion = {};
     st.deferredTapActive = false;
     st.deferredTapFramesLeft = 0u;
+}
+
+// Sleep or controller reset ends a protected session even if the next
+// physical contact is reported on the very same electrode, without an empty scan.
+inline bool hbpEndPadSession(HbpEngineState &st, bool activeBeforeDroppedFrame = false) {
+    if (!activeBeforeDroppedFrame && !st.padMotion.active()) return false;
+    resetHbpTracks(st);
+    return true;
 }
 
 inline uint32_t hbpIsqrt64(uint64_t x) {
@@ -717,6 +741,67 @@ inline void hbpSegmentBlobs(HbpEngineState &st, const int32_t *posDelta, uint32_
     }
 }
 
+inline bool hbpIsNearRecentPalm(const HbpEngineState &, int32_t, int32_t, uint32_t);
+
+// Copyright (c) 2026, SmartPalm contributors (BSD-2-Clause-Patent).
+// Adapted from SmartPalm 2.2's post-routing binding (Frederic711/SmartPalm,
+// faa6863). Bind only the original, moving physical group, not a reusable HID
+// number. Unlike an unconditional latch, reject sustained growth and real palms.
+// Run after assignment, before updating palm history or recycling any slots.
+inline void hbpContinuePadMotion(HbpEngineState &st) {
+    auto &pad = st.padMotion;
+    const uint64_t receipt = pad.receipt, compact = pad.compact;
+    const uint32_t nowMs = pad.scanMs;
+    uint32_t owners = static_cast<uint32_t>(receipt);
+    pad.receipt = pad.compact = 0;
+    if (!owners || pad.interrupted || (pad.bound && pad.bound != receipt) ||
+        !st.cfg.palmRejectEnable || st.deferredTapActive ||
+        (st.blobCount != 2 && st.blobCount != 3)) return;
+
+    HbpBlob *wide = nullptr;
+    uint32_t landing = 0;
+    for (uint32_t b = 0; b < st.blobCount; ++b) {
+        const int slot = st.blobToSlot[b];
+        if (slot < 0 || slot >= static_cast<int>(kHbpInternalSlots)) return;
+        const auto &sl = st.slots[slot];
+        auto &bl = st.blobs[b];
+        // Require 48 ms and 100 px per tip, not just a moving centroid.
+        // Use elapsed time: a long drag can outlive a 16-bit scan counter.
+        if (!sl.active || sl.role != kRoleFinger || sl.everPalm || sl.everCancelled ||
+            sl.hidSlot < 0 || sl.hidSlot >= static_cast<int>(kMaxContacts) ||
+            nowMs - sl.downMs < 48u || sl.maxLogTravel < 100 ||
+            (b && landing != sl.downMs)) return;
+        landing = sl.downMs;
+        const uint32_t bit = 1u << sl.hidSlot;
+        if (!(owners & bit)) return;
+        owners &= ~bit;
+        const int32_t dx = bl.px - sl.rawX, dy = bl.py - sl.rawY;
+        if (dx * dx + dy * dy > 64 * 64 || bl.touchesBorder || bl.elongatedAlongBorder ||
+            hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs)) return;
+        if (!bl.isPalm) {
+            if (bl.areaTaxels > 12) return; // other participants must stay compact
+            continue;
+        }
+        // Same marginal fingertip envelope as OPD2515 #397 (8720e04).
+        if (wide || bl.areaTaxels < 22 || bl.areaTaxels > 26 || bl.major01Mm > 194 ||
+            bl.minor01Mm > 185 || bl.aspectQ8 > 320) return;
+        wide = &bl;
+    }
+    if (owners) return;
+    if (!wide) {
+        pad.compact = receipt;
+        pad.compactMs = nowMs;
+        pad.wideFrames = 0;
+        return;
+    }
+    // At most two adjacent scans within 16 ms of the same compact group.
+    if (receipt != compact || pad.wideFrames >= 2 || nowMs - pad.compactMs > 16u) return;
+    wide->isPalm = false;
+    pad.bound = pad.compact = receipt;
+    ++pad.wideFrames;
+    ++st.stats.padContinuations;
+}
+
 // Stage D: Global minimum-cost assignment via Hungarian algorithm (O(N^3), N <= 12).
 // Prevents ContactID swaps when fast fingers cross or invert relative peak strength.
 inline void hbpMatchGlobal(HbpEngineState &st) {
@@ -729,7 +814,11 @@ inline void hbpMatchGlobal(HbpEngineState &st) {
     }
     const uint32_t nNew = st.blobCount;
     for (uint32_t b = 0; b < nNew; ++b) st.blobToSlot[b] = -1;
-    if (nOld == 0u || nNew == 0u) return;
+    if (nOld == 0u || nNew == 0u) {
+        st.padMotion.interrupted = false;
+        st.padMotion.bound = st.padMotion.compact = st.padMotion.receipt = 0;
+        return;
+    }
 
     const uint32_t n = (nOld > nNew) ? nOld : nNew;
     constexpr int32_t kMaxDistPx = 320;
@@ -817,6 +906,7 @@ inline void hbpMatchGlobal(HbpEngineState &st) {
             }
         }
     }
+    hbpContinuePadMotion(st);
 }
 
 inline void hbpRecordPalm(HbpEngineState &st, int32_t cx, int32_t cy, uint32_t nowMs) {
@@ -862,7 +952,8 @@ inline void processHbpFrame(
     uint32_t rows,
     uint32_t cols,
     uint32_t nowMs,
-    HbpFrameOutput &out
+    HbpFrameOutput &out,
+    uint64_t padReceipt = 0
 ) {
     memset(&out, 0, sizeof(out));
     st.stats.frames++;
@@ -874,6 +965,15 @@ inline void processHbpFrame(
             st.palms[i].valid = false;
         }
     }
+
+    auto &pad = st.padMotion;
+    // Do not use pre-rotation logical travel or pre-stall identity as evidence.
+    // Only the optional continuation is disabled until lift, not normal input.
+    if (pad.rotation != st.cfg.displayRotation || nowMs - pad.scanMs > 60u)
+        pad.interrupted = true;
+    pad.receipt = nowMs != pad.scanMs ? padReceipt : 0;
+    pad.rotation = st.cfg.displayRotation;
+    pad.scanMs = nowMs;
 
     // 2. Segment watershed blobs & fit 2nd-moment ellipses
     hbpSegmentBlobs(st, posDelta, rows, cols);
@@ -1132,6 +1232,14 @@ inline void processHbpFrame(
         if (st.slots[s].active) actInt++;
     }
     out.activeInternalCount = actInt;
+    // This frame reserves lifted IDs. Drop them before they can be reused.
+    if (pad.bound) {
+        uint32_t live = 0;
+        for (uint32_t i = 0; i < out.count; ++i)
+            live |= 1u << static_cast<uint32_t>(out.ids[i]);
+        live &= static_cast<uint32_t>(pad.bound);
+        pad.bound = live ? (pad.bound & 0xffffffff00000000ULL) | live : 0;
+    }
 }
 
 } // namespace opd2515_touch

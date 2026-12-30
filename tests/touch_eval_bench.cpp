@@ -378,6 +378,189 @@ struct NewPipeline {
     }
 };
 
+// Refs #397, issuecomment-8209277192: simultaneous parallel contacts.
+// Only one tip changes size at the turn. Keep the raw cancellation path to
+// processGestureFrame; counting HBP contacts alone misses an early button-up.
+struct PadTurn {
+    unsigned intact = 0, firstCancel = 0, lateScroll = 0, press = 0, release = 0;
+};
+
+enum class TurnCase { Normal, Missed, LateJoin, Palm, Gap, Static, BothWide, Reuse,
+                      LongHold, Rotate, Resume, Loose, FastRun, Deadline, RotateMoving, Recycle, Sleep, Muted, ManualReset, MutedLift };
+
+static PadTurn runPadTurn(unsigned fingers, unsigned wideFrames,
+                          TurnCase test = TurnCase::Normal) {
+    NewPipeline p;
+    p.init();
+    TouchGestureEngine g;
+    initGestureEngine(g);
+    g.cfg.enableThreeFingerDrag = true;
+    g.cfg.enableSwipeNav = false;
+    PadTurn result;
+    PadMotionReceipt receipt = {};
+    int32_t lanes[kMaxContacts] = {};
+    for (unsigned i = 0; i <= 140; ++i) {
+        SimMatrix sim;
+        sim.clear();
+        uint32_t ms = 1000 + i * 8;
+        if (test == TurnCase::Gap && i >= 8) ms += 25;
+        if (test == TurnCase::Resume && i >= 7) ms += 70;
+        if (test == TurnCase::FastRun && i >= 8) ms -= 3 * (i - 7);
+        if (test == TurnCase::Deadline && i >= 9) ++ms;
+        if ((test == TurnCase::Rotate || test == TurnCase::RotateMoving) && i == 7)
+            p.hbp.cfg.displayRotation = g.cfg.displayRotation = 2;
+        const int k = i > 9 ? (i - 9) % 8 : 0;
+        const int x = test == TurnCase::Static || test == TurnCase::Rotate ? 1100 :
+                      i < 6 ? 950 + int(i) * 25 : 1100 - 25 * (k <= 4 ? k : 8 - k);
+        if (i < 140) {
+            for (unsigned f = 0; f < fingers; ++f) {
+                if (test == TurnCase::LateJoin && f == 1 && !i) continue;
+                if (test == TurnCase::Recycle && i == 11 && f == 0) continue;
+                const bool wide = (f == 0 || test == TurnCase::BothWide) && i >= 8 && i < 8 + wideFrames;
+                const bool palm = test == TurnCase::Palm && wide;
+                const bool loose = test == TurnCase::Loose && f == 1 && (i == 6 || i == 7);
+                const int w = palm ? 32 : wide ? 22 : loose ? 18 : 10;
+                sim.addBlobPx(x, 1800 - 310 * int(f), 240, w, palm ? 38 : w + 1);
+            }
+        }
+        // #397 (7e281ee): the 16-bit scan age used to wrap during a long hold.
+        if (i == 6 && test == TurnCase::LongHold) {
+            for (auto &slot : p.hbp.slots) {
+                if (slot.active) slot.ageFrames = 0xfffeu;
+            }
+        }
+        if (i == 8 && test == TurnCase::Reuse) resetHbpTracks(p.hbp);
+        const bool reset = test == TurnCase::Sleep || test == TurnCase::ManualReset ||
+                           test == TurnCase::Muted;
+        if (reset && i == 11) {
+            assert(p.hbp.padMotion.bound);
+            if (fingers == 3) assert(g.heldButtons & 1u);
+            // Controller reset cannot depend on a successful acknowledgement.
+            assert(hbpEndPadSession(p.hbp));
+            (void)receipt.take(1, kModeTrackpad);
+            if (test == TurnCase::Muted) {
+                // No ordinary sink callback while disabled; only release.
+                const auto up = releasePadSession(g);
+                assert(up.emitTrackpad && !up.buttons && !releasePadSession(g).emitTrackpad);
+            } else {
+                auto cancel = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr,
+                                                  nullptr, ms, 0x1fu);
+                if (fingers == 3) assert(cancel.emitTrackpad && !cancel.buttons);
+            }
+            assert(!g.heldButtons && !p.hbp.padMotion.bound);
+            assert(!hbpEndPadSession(p.hbp));
+        }
+        hbpApplyMaskedCmr(p.hbp, sim.delta, kRows, kCols);
+        auto &o = p.lastOut;
+        const bool hadPad = p.hbp.padMotion.active();
+        processHbpFrame(p.hbp, sim.delta, kRows, kCols, ms, o, receipt.take(1, kModeTrackpad));
+        if (test == TurnCase::MutedLift && i == 140) {
+            // The last lift was processed before the output was disabled:
+            // the empty scan retired the binding but the sink never saw Up.
+            assert(!o.count && !p.hbp.padMotion.bound && (g.heldButtons & 1u));
+            assert(hbpEndPadSession(p.hbp, hadPad));
+            const auto up = releasePadSession(g);
+            if (up.emitTrackpad && !up.buttons) result.release = i + 1;
+            assert(!g.heldButtons && !releasePadSession(g).emitTrackpad);
+            break;
+        }
+        if (test == TurnCase::RotateMoving && i == 6) assert(p.hbp.padMotion.compact);
+        if (test == TurnCase::Recycle && (i == 11 || i == 12)) {
+            assert(o.count == i - 10);
+            assert(static_cast<uint32_t>(p.hbp.padMotion.bound) == (1u << o.ids[0]));
+        }
+        if (reset && i == 11)
+            assert(o.count == fingers && !p.hbp.padMotion.bound);
+        if (test == TurnCase::Normal && wideFrames == 2) {
+            const uint32_t bound = (i >= 8 && i < 140) ? (1u << fingers) - 1u : 0;
+            assert(static_cast<uint32_t>(p.hbp.padMotion.bound) == bound);
+            if (bound) assert(p.hbp.padMotion.bound >> 32 == 1);
+        }
+        const auto go = processGestureFrame(g, kModeTrackpad, o.count, o.xs, o.ys,
+                                            o.ids, ms, o.cancelMask);
+        if (test != TurnCase::Missed || i != 7)
+            receipt.publish(1, trackpadMotionOwners(g, o.count, o.cancelMask));
+        if (o.cancelMask && !result.firstCancel) result.firstCancel = i + 1;
+        bool intact = o.count == fingers;
+        for (unsigned n = 0; n < o.count; ++n) {
+            const unsigned id = static_cast<unsigned>(o.ids[n]);
+            assert(id < kMaxContacts);
+            if (!i) lanes[id] = o.ys[n];
+            if (abs(lanes[id] - o.ys[n]) > 100) intact = false;
+        }
+        if (intact && i < 140) ++result.intact;
+        if (i >= 11 && i < 140 && (go.scrollH || go.scrollV)) ++result.lateScroll;
+        if (go.emitTrackpad) {
+            if ((go.buttons & 1) && !result.press) result.press = i + 1;
+            if (!(go.buttons & 1) && result.press && !result.release) result.release = i + 1;
+        }
+    }
+    assert(g.stats.taps == 0 && g.stats.rclicks == 0);
+    if (test == TurnCase::Normal && wideFrames == 2) assert(p.hbp.stats.padContinuations == 2);
+    if (test == TurnCase::Reuse) assert(p.hbp.stats.padContinuations == 0);
+    return result;
+}
+
+static void testPadTurn() {
+    PadMotionReceipt receipt = {};
+    receipt.publish(1, 3);
+    assert(!receipt.take(2, kModeTrackpad)); // changed mode generation
+    receipt.publish(2, 3);
+    assert(!receipt.take(2, kModeTouch));
+    receipt.publish(2, 3);
+    const uint64_t taken = receipt.take(2, kModeTrackpad);
+    assert(taken && !receipt.take(2, kModeTrackpad));
+    // A mode change after classification must not hand an already accepted
+    // contact to a keyboard rectangle, to direct touch or to a new pad.
+    PadDispatch same = {kModeTrackpad, 2, 0};
+    PadDispatch next = {kModeTrackpad, 3, 0};
+    PadDispatch direct = {kModeTouch, 2, 0};
+    // The old report may reach the command gate on either side of reset.
+    assert(same.canSubmit(kModeTrackpad, 2));
+    assert(!same.canSubmit(kModeTrackpad, 3) && !same.canSubmit(kModeTouch, 2));
+    assert(!same.blocked(taken) && next.blocked(taken) == 3 && direct.blocked(taken) == 3);
+    int32_t x[] = {2, 4, 6}, y[] = {3, 5, 7}, ids[] = {1, 4, 0}, w[] = {5, 7, 9};
+    uint8_t ew[] = {8, 10, 12}, eh[] = {9, 11, 13};
+    uint32_t n = 3;
+    assert(removePadContacts(direct.blocked(taken), n, x, y, ids, w, ew, eh) == 3);
+    assert(n == 1 && ids[0] == 4 && x[0] == 4 && y[0] == 5 && w[0] == 7 &&
+           ew[0] == 10 && eh[0] == 11);
+
+    const auto two = runPadTurn(2, 2), three = runPadTurn(3, 2);
+    const auto twoControl = runPadTurn(2, 0), threeControl = runPadTurn(3, 0);
+    printf("turn: scroll ids=%u/140 cancel=%u wheel=%u (control %u); "
+            "drag ids=%u/140 cancel=%u up=%u (control %u)\n",
+            two.intact, two.firstCancel, two.lateScroll, twoControl.lateScroll,
+            three.intact, three.firstCancel, three.release, threeControl.release);
+    assert(twoControl.intact == 140 && twoControl.lateScroll > 0);
+    assert(threeControl.intact == 140 && threeControl.press && threeControl.release == 141);
+    assert(two.intact == 140 && !two.firstCancel && two.lateScroll > 0);
+    assert(three.intact == 140 && !three.firstCancel && three.press == threeControl.press &&
+           three.release == 141);
+    assert(runPadTurn(2, 2, TurnCase::LongHold).intact == 140);
+    assert(runPadTurn(3, 2, TurnCase::LongHold).release == 141);
+    assert(runPadTurn(2, 2, TurnCase::Rotate).firstCancel == 9);
+    assert(runPadTurn(2, 2, TurnCase::RotateMoving).firstCancel == 9);
+    (void)runPadTurn(2, 2, TurnCase::Recycle);
+    (void)runPadTurn(2, 2, TurnCase::Sleep);
+    (void)runPadTurn(3, 2, TurnCase::Sleep);
+    (void)runPadTurn(3, 2, TurnCase::Muted);
+    assert(runPadTurn(3, 2, TurnCase::MutedLift).release == 141);
+    (void)runPadTurn(3, 2, TurnCase::ManualReset);
+    assert(runPadTurn(3, 2, TurnCase::Resume).firstCancel == 9);
+    assert(runPadTurn(2, 2, TurnCase::Loose).firstCancel == 9);
+    assert(runPadTurn(2, 3, TurnCase::FastRun).firstCancel == 11); // 5+5+5 ms
+    assert(runPadTurn(2, 2, TurnCase::Deadline).firstCancel == 10); // 8+9 ms
+    assert(runPadTurn(2, 3).firstCancel == 11); // sustained widening
+    assert(runPadTurn(2, 2, TurnCase::Missed).firstCancel == 9);
+    assert(runPadTurn(2, 2, TurnCase::Reuse).intact == 8);
+    assert(runPadTurn(3, 2, TurnCase::LateJoin).firstCancel == 9);
+    assert(runPadTurn(2, 2, TurnCase::Palm).firstCancel == 9);
+    assert(runPadTurn(2, 2, TurnCase::Gap).firstCancel == 9);
+    assert(runPadTurn(2, 2, TurnCase::Static).firstCancel == 9);
+    assert(runPadTurn(2, 2, TurnCase::BothWide).firstCancel == 9);
+}
+
 // ============================================================================
 // Quantitative Benchmark Metrics Structure
 // ============================================================================
@@ -1102,6 +1285,7 @@ static int replayRecordedFile(const char *path) {
 }
 
 static void assertStrictProductionGates(const BenchMetrics &m) {
+    testPadTurn();
     assert(m.close2fRecallPct == 100);
     assert(m.minSeparableMm <= 11.0);
     assert(m.multi5fRecallPct == 100);

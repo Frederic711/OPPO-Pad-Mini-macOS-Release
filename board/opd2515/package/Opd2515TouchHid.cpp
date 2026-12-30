@@ -65,6 +65,7 @@ extern volatile int32_t  opd2515_touch_w[10];
 extern volatile uint8_t  opd2515_touch_ew[10];
 extern volatile uint8_t  opd2515_touch_eh[10];
 extern volatile uint32_t opd2515_touch_cancel_mask;
+extern volatile uint64_t opd2515_touch_pad_binding;
 extern volatile uint32_t opd2515_touch_rotation;
 volatile uint32_t opd2515_touch_pointer_first = 1u;   // kern.opd2515.touch_pointer_first
 extern volatile uint64_t opd2515_touch_capture_abs;
@@ -469,7 +470,7 @@ class Opd2515TouchHid : public IOHIDDevice {
         }
     }
 
-    static IOReturn submitAction(OSObject *owner, void *bytes, void *length, void *, void *) {
+    static IOReturn submitAction(OSObject *owner, void *bytes, void *length, void *padRoute, void *) {
         Opd2515TouchHid *self = OSDynamicCast(Opd2515TouchHid, owner);
         if (!self) return kIOReturnBadArgument;
         uintptr_t len = reinterpret_cast<uintptr_t>(length);
@@ -481,6 +482,15 @@ class Opd2515TouchHid : public IOHIDDevice {
         else                                 lenOk = (len == kTouchReportLen);
         if (self->stopping || self->reporting) return kIOReturnNotReady;
         if (!self->inputReport || !lenOk) return kIOReturnBadArgument;
+        if (self->kind == kDevTrackpad) {
+            // Synchronous runAction keeps the route alive. A mode switch
+            // serializes its release here too: a stale Down cannot follow it.
+            const auto *route = static_cast<const opd2515_touch::PadDispatch *>(padRoute);
+            if (route && !route->canSubmit(__atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE),
+                                           __atomic_load_n(&gModeSeq, __ATOMIC_ACQUIRE)))
+                return kIOReturnNotReady;
+            __atomic_store_n(&self->lastTpButtons, static_cast<uint8_t *>(bytes)[1], __ATOMIC_RELEASE);
+        }
         self->reporting = true;
         self->inputReport->setLength(len);
         IOReturn rc = (self->inputReport->writeBytes(0, bytes, len) == len)
@@ -572,17 +582,17 @@ public:
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kMouseReportLen)));
     }
 
-    void sendTrackpadReport(uint8_t buttons, int16_t dx, int16_t dy, int8_t scrollV, int8_t scrollH) {
+    void sendTrackpadReport(uint8_t buttons, int16_t dx, int16_t dy, int8_t scrollV, int8_t scrollH,
+                            opd2515_touch::PadDispatch *route = nullptr) {
         if (!gate || stopping || kind != kDevTrackpad) return;
         const uint8_t masked = static_cast<uint8_t>(buttons & 0x07u);
         uint8_t report[kTrackpadReportLen] = {};
         opd2515_touch::encodeTrackpadReport(masked, dx, dy, scrollV, scrollH, report);
-        __atomic_store_n(&lastTpButtons, masked, __ATOMIC_RELEASE);
         uint64_t now = mach_absolute_time(), ns = 0ULL;
         absolutetime_to_nanoseconds(now, &ns);
         __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
         __atomic_store_n(&opd2515_last_hid_inject_us, ns / 1000ULL, __ATOMIC_RELEASE);
-        gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTrackpadReportLen)));
+        gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kTrackpadReportLen)), route);
     }
 
     void sendMouseFrame(bool pressed, int32_t x, int32_t y) {
@@ -910,6 +920,7 @@ static opd2515_touch::TouchGestureEngine gGesture = {};
 static opd2515_kbd::KbdTouchSplitState gKbdTouchSplit = {};
 static uint32_t gAppliedCfgSeq = 0;
 static volatile uint32_t gGestureNeedsTick = 0;
+static opd2515_touch::PadMotionReceipt gPadMotionReceipt = {};
 
 // Lock-protected MPSC ring buffer for asynchronous HID keyboard / consumer events
 // (enqueued from usbcon, touch gestures, or Report ID 7 setReport; drained by kbdWorkerThread).
@@ -1527,16 +1538,17 @@ static uint32_t hidNowMs() {
 // Reset gesture state AND release any latched virtual-trackpad button.
 // macOS IOHIDPointerEventTranslator bitwise-ORs button masks across all pointer senders,
 // so wiping gGesture.heldButtons/pulseButton without sending buttons=0 leaves left-click stuck.
-static void resetGestureAndReleaseTrackpad() {
-    const bool hadBtn = (gGesture.heldButtons != 0u || gGesture.pulseButton != 0u);
-    opd2515_touch::resetGestureSession(gGesture);
+static void resetGestureAndReleaseTrackpad(bool fencePad = false) {
+    gPadMotionReceipt.publish(0, 0);
+    const bool hadBtn = opd2515_touch::releasePadSession(gGesture).emitTrackpad;
     opd2515_kbd::resetKbdTouchSplitContacts(gKbdTouchSplit);
     __atomic_store_n(&gGestureNeedsTick, 0u, __ATOMIC_RELEASE);
     if (Opd2515TouchHid *tp = __atomic_load_n(&gTrackpadDev, __ATOMIC_ACQUIRE)) {
-        if (hadBtn || tp->getLastTpButtons() != 0u) {
-            tp->sendTrackpadReport(0u, 0, 0, 0, 0);
-            __atomic_fetch_add(&gTpOrphanReleases, 1u, __ATOMIC_RELAXED);
-        }
+        // Even if the old Down is still in flight, enqueue its matching
+        // release under the same gate after invalidating the old generation.
+        const bool latched = hadBtn || tp->getLastTpButtons() != 0u;
+        if (fencePad || latched) tp->sendTrackpadReport(0u, 0, 0, 0, 0);
+        if (latched) __atomic_fetch_add(&gTpOrphanReleases, 1u, __ATOMIC_RELAXED);
     }
 }
 
@@ -1544,7 +1556,7 @@ static void applyModeChangeInternal(uint32_t mode, const char *source) {
     if (mode < 1u || mode > 4u) mode = 1u;
     const uint32_t prev = __atomic_exchange_n(&gActiveMode, mode, __ATOMIC_ACQ_REL);
     const uint32_t seq  = __atomic_add_fetch(&gModeSeq, 1u, __ATOMIC_ACQ_REL);
-    resetGestureAndReleaseTrackpad();
+    resetGestureAndReleaseTrackpad(prev == opd2515_touch::kModeTrackpad);
     if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
         t->sendTouchFrame(0, nullptr, nullptr, nullptr, nullptr);
     }
@@ -1558,10 +1570,11 @@ static void applyModeChangeInternal(uint32_t mode, const char *source) {
     }
 }
 
-static void applyGestureOutput(const opd2515_touch::GestureOutput &go) {
+static void applyGestureOutput(const opd2515_touch::GestureOutput &go,
+                               opd2515_touch::PadDispatch *route = nullptr) {
     if (go.emitTrackpad) {
         if (Opd2515TouchHid *tp = __atomic_load_n(&gTrackpadDev, __ATOMIC_ACQUIRE)) {
-            tp->sendTrackpadReport(go.buttons, go.relX, go.relY, go.scrollV, go.scrollH);
+            tp->sendTrackpadReport(go.buttons, go.relX, go.relY, go.scrollV, go.scrollH, route);
         }
     }
     switch (go.keyAction) {
@@ -1674,8 +1687,10 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
                                        const int32_t *ids, const int32_t *ws, uint32_t nowMs,
                                        uint64_t captureAbs = 0ULL,
                                        const uint8_t *ew = nullptr, const uint8_t *eh = nullptr,
-                                       uint32_t cancelMask = 0u) {
-    const uint32_t mode = __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
+                                       uint32_t cancelMask = 0u,
+                                       opd2515_touch::PadDispatch *route = nullptr,
+                                       uint32_t boundIds = 0u) {
+    const uint32_t mode = route ? route->mode : __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
     if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;
     syncGestureConfigIfNeeded();
     if (mode != opd2515_touch::kModeTouch) (void)opd2515_touch::pointerFirst(gPointerFirst, count, false);
@@ -1685,8 +1700,11 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
             __atomic_load_n(&gKbdDirectRectPacked, __ATOMIC_ACQUIRE));
         const opd2515_kbd::KbdDirectRect rect2 = opd2515_kbd::unpackDirectRect(
             __atomic_load_n(&gKbdDirectRect2Packed, __ATOMIC_ACQUIRE));
-        const opd2515_kbd::KbdTouchSplitResult split = opd2515_kbd::splitTrackpadTouchesForDirectRects(
+        opd2515_kbd::KbdTouchSplitResult split = opd2515_kbd::splitTrackpadTouchesForDirectRects(
             gKbdTouchSplit, rect1, rect2, count, xs, ys, ids, ws);
+        if (boundIds && split.directCount)
+            cancelMask |= opd2515_touch::removePadContacts(boundIds, split.directCount,
+                split.directXs, split.directYs, split.directIds, split.directWs);
         if (split.emitDirectTouch || cancelMask != 0u) {
             if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
                 t->sendTouchFrame(split.directCount, split.directXs, split.directYs, split.directIds,
@@ -1696,7 +1714,9 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
         if (split.emitTrackpadFrame) {
             opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
                 gGesture, mode, split.tpCount, split.tpXs, split.tpYs, split.tpIds, nowMs, cancelMask);
-            applyGestureOutput(go);
+            if (route && split.directCount == 0)
+                route->owners = opd2515_touch::trackpadMotionOwners(gGesture, split.tpCount, cancelMask);
+            applyGestureOutput(go, route);
         }
     } else if (mode == opd2515_touch::kModeTouch) {
         opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
@@ -1750,6 +1770,7 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
 }
 
 void dispatchTouchSink(void *) {
+    uint64_t binding = 0;
     uint32_t count = 0;
     uint32_t cancelMask = 0u;
     uint64_t captureAbs = 0ULL;
@@ -1761,6 +1782,7 @@ void dispatchTouchSink(void *) {
         uint32_t n = __atomic_load_n(&opd2515_touch_count, __ATOMIC_RELAXED);
         captureAbs = opd2515_touch_capture_abs;
         cancelMask = __atomic_load_n(&opd2515_touch_cancel_mask, __ATOMIC_RELAXED);
+        binding = __atomic_load_n(&opd2515_touch_pad_binding, __ATOMIC_RELAXED);
         if (n > kMaxContacts) n = kMaxContacts;
         for (uint32_t i = 0; i < n; ++i) {
             xs[i]  = opd2515_touch_x[i];
@@ -1800,7 +1822,17 @@ void dispatchTouchSink(void *) {
         __atomic_store_n(&gStylusCancelledTouch, 0u, __ATOMIC_RELEASE);
     }
 
-    dispatchTouchFrameInternal(count, xs, ys, ids, ws, hidNowMs(), captureAbs, ew, eh, cancelMask);
+    // Only the physical sink can issue a receipt. Synthetic injection never binds.
+    opd2515_touch::PadDispatch route = {
+        __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gModeSeq, __ATOMIC_ACQUIRE), 0u
+    };
+    const uint32_t blocked = route.blocked(binding);
+    if (blocked)
+        cancelMask |= opd2515_touch::removePadContacts(blocked, count, xs, ys, ids, ws, ew, eh);
+    dispatchTouchFrameInternal(count, xs, ys, ids, ws, hidNowMs(), captureAbs, ew, eh, cancelMask,
+                               &route, static_cast<uint32_t>(binding));
+    if (route.owners) gPadMotionReceipt.publish(route.generation, route.owners);
     if (count > 0) {
         uint64_t now = mach_absolute_time(), dtNs = 0, nowNs = 0;
         absolutetime_to_nanoseconds(now, &nowNs);
@@ -2353,6 +2385,18 @@ void opd2515_touch_hid_print_gesture_status(void) {
 void opd2515_touch_hid_sim_gesture(uint32_t kind) {
     PtrAction a = { kPtrSimGest, static_cast<int32_t>(kind), 0, 0, 0, 0, 0, 0 };
     ptrEnqueue(a);
+}
+
+// Same worker as dispatchTouchSink. May only clear state and send buttons-up.
+void opd2515_touch_hid_retire_pad(void) {
+    resetGestureAndReleaseTrackpad();
+}
+
+// Called by the same touch worker before the next HBP scan. Do not let a
+// mode round-trip or a missed dispatch renew a previous authorization.
+uint64_t opd2515_touch_hid_take_pad_motion(void) {
+    return gPadMotionReceipt.take(__atomic_load_n(&gModeSeq, __ATOMIC_ACQUIRE),
+                                  __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE));
 }
 
 uint32_t opd2515_touch_hid_get_mode(void) {

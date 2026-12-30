@@ -44,6 +44,8 @@ extern "C" {
 void opd2515_touch_hid_start(void);
 void opd2515_touch_hid_set_mode(uint32_t mode); // 1=touch, 2=mouse, 3=both, 4=trackpad
 uint32_t opd2515_touch_hid_get_mode(void);
+uint64_t opd2515_touch_hid_take_pad_motion(void);
+void opd2515_touch_hid_retire_pad(void);
 void opd2515_touch_hid_tick(void);
 void opd2515_touch_hid_print_status(void);
 void opd2515_touch_hid_print_gesture_status(void);
@@ -83,11 +85,13 @@ volatile int32_t  opd2515_touch_w[10] = {};
 volatile uint8_t  opd2515_touch_ew[10] = {};
 volatile uint8_t  opd2515_touch_eh[10] = {};
 volatile uint32_t opd2515_touch_cancel_mask = 0u;
+volatile uint64_t opd2515_touch_pad_binding = 0;
 volatile uint32_t opd2515_touch_rotation = 0u;
 volatile uint64_t opd2515_touch_capture_abs = 0;
 volatile uint32_t opd2515_touch_max_x = 1680;
 volatile uint32_t opd2515_touch_max_y = 2520;
 static volatile uint32_t gTouchSleeping = 0;
+static volatile uint32_t gPadSessionEpoch = 0;
 // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen (Opd2515TouchTap.h).
 volatile uint32_t opd2515_touch_tap_wake = 1u;   // s6 tune touch.wake
 // Without that the controller sleeps while the screen is dark; 0 = it is only not read.
@@ -101,6 +105,7 @@ static void tapLineFell(void) {                  // primary interrupt context
 // The last core asks before it waits: the line fell, but the touch thread did not get to run any more.
 int opd2515_touch_tap_pending(void) { return __atomic_load_n(&gTapLine, __ATOMIC_ACQUIRE) != __atomic_load_n(&gTapDone, __ATOMIC_ACQUIRE) ? 1 : 0; }
 void opd2515_touch_set_sleep(int sleep) {
+    if (sleep) __atomic_add_fetch(&gPadSessionEpoch, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
     if (!sleep) thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)));   // tapWait()
 }
@@ -1212,6 +1217,7 @@ static int opd2515TouchUsbconCmd(const char *line) {
     }
     if (strncmp(arg, "hid", 3) == 0 && parseIntArg(arg + 3, &val)) {
         gHidEnable = val ? 1u : 0u;
+        if (!val) __atomic_add_fetch(&gPadSessionEpoch, 1u, __ATOMIC_RELEASE);
         sm8845_usbcon_printf("\r\n[touch] hid=%u\r\n", gHidEnable);
         return 1;
     }
@@ -1971,6 +1977,34 @@ bool parseIcInfo(const uint8_t *buf, size_t maxLen, uint32_t *outTouchAddr, uint
     return misc.touch_data_addr != 0;
 }
 
+static void cancelHidContacts(uint64_t resetAbs, bool retiringPad) {
+    // Cancel any active HID touch slots immediately so a session reset never leaves a stuck finger.
+    opd2515_touch_seq = opd2515_touch_seq + 1u;
+    __asm__ volatile("dmb ish" ::: "memory");
+    opd2515_touch_capture_abs = resetAbs;
+    opd2515_touch_count = 0u;
+    opd2515_touch_cancel_mask = 0x1fu;
+    opd2515_touch_pad_binding = 0;
+    __asm__ volatile("dmb ish" ::: "memory");
+    opd2515_touch_seq = opd2515_touch_seq + 1u;
+    gLastCnt = 0u;
+    if (gHidEnable && native_legacy_retirement_calls > 0) {
+        if (void (*sink)(void *) = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
+            sink(gTouchHidCtx);
+            return;
+        }
+    }
+    if (retiringPad) opd2515_touch_hid_retire_pad();
+}
+
+static void retireBoundPad(GoodixSession &s, uint32_t &prevCount) {
+    (void)opd2515_touch_hid_take_pad_motion();
+    if (opd2515_touch::hbpEndPadSession(s.hbp)) {
+        prevCount = 0;
+        cancelHidContacts(mach_absolute_time(), true);
+    }
+}
+
 __attribute__((noinline))
 static void syncAndRunHbpCmr(GoodixSession *s, uint32_t rows, uint32_t cols) {
     s->hbp.cfg.thresh = gThresh;
@@ -1989,7 +2023,9 @@ static void syncAndRunHbpCmr(GoodixSession *s, uint32_t rows, uint32_t cols) {
 
 __attribute__((noinline))
 static void runHbpProcessStep(GoodixSession *s, uint32_t rows, uint32_t cols, uint32_t nowMs) {
-    opd2515_touch::processHbpFrame(s->hbp, s->delta, rows, cols, nowMs, s->hbpOut);
+    const uint64_t receipt = opd2515_touch_hid_take_pad_motion();
+    opd2515_touch::processHbpFrame(s->hbp, s->delta, rows, cols, nowMs, s->hbpOut,
+                                  (gHidEnable && native_legacy_retirement_calls > 0) ? receipt : 0);
 }
 
 __attribute__((noinline))
@@ -2098,6 +2134,7 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
         s->hbpProto = opd2515_touch::kHbpProtoAuto;
         gHbpProtoVer = 0u;
         memset(s->baseFp, 0, sizeof(s->baseFp));
+        const bool retiringPad = s->hbp.padMotion.active();
         opd2515_touch::resetHbpTracks(s->hbp);
         gStylusFilter.reset();
         gStylusLastInR = 0u;
@@ -2106,20 +2143,7 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
             gStylusEmitCnt = gStylusEmitCnt + 1u;
             opd2515_touch_hid_stylus(0u, lastPenX, lastPenY, 0u, 0, 0, resetAbs);
         }
-        // Cancel any active HID touch slots immediately so an IC/WDT reset never leaves a stuck finger.
-        opd2515_touch_seq = opd2515_touch_seq + 1u;
-        __asm__ volatile("dmb ish" ::: "memory");
-        opd2515_touch_capture_abs = resetAbs;
-        opd2515_touch_count = 0u;
-        opd2515_touch_cancel_mask = 0x1fu;
-        __asm__ volatile("dmb ish" ::: "memory");
-        opd2515_touch_seq = opd2515_touch_seq + 1u;
-        gLastCnt = 0u;
-        if (gHidEnable && native_legacy_retirement_calls > 0) {
-            if (void (*sink)(void *) = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
-                sink(gTouchHidCtx);
-            }
-        }
+        cancelHidContacts(resetAbs, retiringPad);
         return true;
     }
     return false;
@@ -2378,7 +2402,13 @@ void touchBringupThread(void *, wait_result_t) {
     uint32_t prevCount = 0;
     uint32_t moveSeq = 0;
     bool desktopRecalDone = false;
+    uint32_t padEpoch = __atomic_load_n(&gPadSessionEpoch, __ATOMIC_ACQUIRE);
     for (;;) {
+        const uint32_t epoch = __atomic_load_n(&gPadSessionEpoch, __ATOMIC_ACQUIRE);
+        if (epoch != padEpoch) {
+            retireBoundPad(*s, prevCount);
+            padEpoch = epoch;
+        }
         if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
             if (opd2515_touch_tap_wake == 0u && opd2515_touch_dark_sleep == 0u && s->tap.is == opd2515_touch::kRunning) {
                 IOSleep(200);
@@ -2464,6 +2494,7 @@ void touchBringupThread(void *, wait_result_t) {
                     pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5],
                     ack[0], ack[1], ack[2], ack[3], ack[4], ack[5], ack[6], ack[7]);
             } else if (act == kActReset) {
+                retireBoundPad(*s, prevCount);
                 uint8_t rbuf[4] = {};
                 const bool confirmed = goodixReset(*s, rbuf);
                 sm8845_usbcon_printf("\r\n[touch] reset done: confirm=%u rx=%02x%02x%02x%02x irq=0x%x rst=0x%x\r\n",
@@ -2528,6 +2559,7 @@ void touchBringupThread(void *, wait_result_t) {
         }
 
         if (__atomic_exchange_n(&gRecalReq, 0u, __ATOMIC_ACQ_REL) != 0) {
+            retireBoundPad(*s, prevCount);
             s->baseReady = false;
             s->baseCount = 0;
             memset(s->baseFp, 0, sizeof(s->baseFp));
@@ -2810,6 +2842,7 @@ void touchBringupThread(void *, wait_result_t) {
         if (s->tap.wasReset) {
             if (opd2515_touch::pictureUnwritten(mat, kN)) continue;
             s->tap.wasReset = false;
+            retireBoundPad(*s, prevCount);
             if (!s->baseReady && s->baseCount != 0u) {   // half measured: from the beginning, a reset has to settle first
                 memset(s->baseFp, 0, sizeof(s->baseFp));
                 s->baseCount = 0u;
@@ -2938,6 +2971,9 @@ void touchBringupThread(void *, wait_result_t) {
 
         // Stages B-E: Watershed segmentation, 2nd-moment ellipse fitting, Hungarian global
         // velocity-predicted tracking, and per-contact palm/satellite/edge-guard + single-slot cancel.
+        // A final lift can erase the binding just as HID is disabled.
+        // Remember the pre-scan session until the sink has consumed the Up.
+        const bool hadPad = s->hbp.padMotion.active();
         runHbpProcessStep(s, rows, cols, nowMs);
         gPalmRejects = s->hbp.stats.palmRejects + s->hbp.stats.palmSatRejects;
         const uint32_t valid = s->hbpOut.count;
@@ -2957,6 +2993,7 @@ void touchBringupThread(void *, wait_result_t) {
             opd2515_touch_capture_abs = captureAbs;
             opd2515_touch_count = valid;
             opd2515_touch_cancel_mask = cancelMask;
+            opd2515_touch_pad_binding = s->hbp.padMotion.bound;
             for (uint32_t i = 0; i < valid; ++i) {
                 opd2515_touch_id[i] = s->hbpOut.ids[i];
                 opd2515_touch_x[i]  = s->hbpOut.xs[i];
@@ -2970,10 +3007,11 @@ void touchBringupThread(void *, wait_result_t) {
 
             // Gate live HID dispatch until WindowServer has presented at least 1 desktop frame
             // so boot-text OLED scan noise never interrupts macOS auto-login.
-            if (gHidEnable && native_legacy_retirement_calls > 0) {
-                if (void (*sink)(void *) = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
-                    sink(gTouchHidCtx);
-                }
+            auto sink = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE);
+            if (gHidEnable && native_legacy_retirement_calls > 0 && sink) {
+                sink(gTouchHidCtx);
+            } else if (opd2515_touch::hbpEndPadSession(s->hbp, hadPad)) {
+                opd2515_touch_hid_retire_pad();
             }
 
             uint32_t rl = gRawLog;
